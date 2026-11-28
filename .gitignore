@@ -1,0 +1,6 @@
+build/
+*.app/
+display-guard
+.DS_Store
+.swiftpm/
+.build/
