@@ -7,7 +7,7 @@ BIN_DIR="${BIN_DIR:-$HOME/.local/bin}"
 LABEL="io.displayguard.builtin-display-guard"
 AGENTS_DIR="$HOME/Library/LaunchAgents"
 PLIST_PATH="$AGENTS_DIR/$LABEL.plist"
-LOG_PATH="${LOG_PATH:-/tmp/builtin-display-guard.log}"
+LOG_PATH="${LOG_PATH:-$HOME/Library/Logs/builtin-display-guard.log}"
 UID_NUM="$(id -u)"
 
 "$ROOT_DIR/build.sh"

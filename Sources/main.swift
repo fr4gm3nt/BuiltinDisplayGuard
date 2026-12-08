@@ -2,8 +2,31 @@ import AppKit
 import CoreGraphics
 import Darwin
 import Foundation
+import os
 
-private let appVersion = "1.0.0"
+private let appVersion = "1.1.0"
+
+private let osLogger = Logger(subsystem: "io.displayguard.BuiltinDisplayGuard", category: "display")
+
+// MARK: - Timing (seconds)
+
+private enum Timing {
+    /// Delay after system / screen wake before touching display configuration.
+    static let afterWake: TimeInterval = 4.0
+    /// Debounce after a display reconfiguration callback.
+    static let afterReconfig: TimeInterval = 2.5
+    /// Re-check interval while the display list is still changing.
+    static let stabilityRecheck: TimeInterval = 1.5
+    /// Max number of stability re-checks before giving up for this event.
+    static let maxStabilityAttempts = 6
+    /// Minimum gap between two configuration changes made by this app.
+    static let changeCooldown: TimeInterval = 5.0
+}
+
+enum ReconcileResult {
+    case done
+    case deferred(TimeInterval)
+}
 
 // MARK: - Localization (EN / PL)
 
@@ -202,10 +225,16 @@ final class DisplayController {
     private let apis = PrivateDisplayAPIs.shared
     private let lastBuiltinKey = "lastKnownBuiltinDisplayID"
     private var isReconciling = false
+    private var lastConfigurationChange: Date?
+    private var cachedBuiltinID: CGDirectDisplayID?
+
+    /// Set by the app delegate between screensDidSleep and screensDidWake.
+    var screensAsleep = false
 
     private init() {}
 
     func log(_ message: String) {
+        osLogger.notice("\(message, privacy: .public)")
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let ts = formatter.string(from: Date())
@@ -273,8 +302,11 @@ final class DisplayController {
     func findBuiltinDisplayID() -> CGDirectDisplayID? {
         let ids = allDisplayIDs()
         for id in ids where isBuiltin(id) {
-            CFPreferencesSetAppValue(lastBuiltinKey as CFString, NSNumber(value: id), OperatingMode.bundleDomain as CFString)
-            CFPreferencesAppSynchronize(OperatingMode.bundleDomain as CFString)
+            if cachedBuiltinID != id {
+                cachedBuiltinID = id
+                CFPreferencesSetAppValue(lastBuiltinKey as CFString, NSNumber(value: id), OperatingMode.bundleDomain as CFString)
+                CFPreferencesAppSynchronize(OperatingMode.bundleDomain as CFString)
+            }
             return id
         }
 
@@ -301,10 +333,31 @@ final class DisplayController {
             if let b = builtinID, id == b { return false }
             if isBuiltin(id) { return false }
             guard CGDisplayIsOnline(id) != 0 else { return false }
+            guard CGDisplayIsAsleep(id) == 0 else { return false }
             guard CGDisplayVendorNumber(id) != 0 else { return false }
             guard CGDisplayPixelsWide(id) > 1 && CGDisplayPixelsHigh(id) > 1 else { return false }
             return true
         }
+    }
+
+    /// Stable fingerprint of the current display topology (IDs + online/asleep state).
+    func topologySnapshot() -> String {
+        allDisplayIDs().sorted().map { id in
+            "\(id):\(CGDisplayIsOnline(id)):\(CGDisplayIsAsleep(id)):\(CGDisplayPixelsWide(id))x\(CGDisplayPixelsHigh(id))"
+        }.joined(separator: ",")
+    }
+
+    /// True while the display system is in a transitional state where changing
+    /// the configuration risks racing with WindowServer (sleep, wake, reprobing).
+    func displaySystemIsTransitioning() -> Bool {
+        if screensAsleep { return true }
+        if CGDisplayIsAsleep(CGMainDisplayID()) != 0 { return true }
+        let ids = allDisplayIDs()
+        let builtin = findBuiltinDisplayID()
+        for id in ids where id != builtin && CGDisplayIsOnline(id) != 0 {
+            if CGDisplayIsAsleep(id) != 0 { return true }
+        }
+        return false
     }
 
     func displayName(for id: CGDirectDisplayID) -> String {
@@ -315,6 +368,12 @@ final class DisplayController {
             if let first = names.values.first(where: { !$0.isEmpty }) { return first }
         }
         return L10n.displayFallbackName(id)
+    }
+
+    /// Seconds left until another configuration change is allowed (0 = allowed now).
+    func remainingCooldown() -> TimeInterval {
+        guard let last = lastConfigurationChange else { return 0 }
+        return max(0, Timing.changeCooldown - Date().timeIntervalSince(last))
     }
 
     @discardableResult
@@ -348,6 +407,7 @@ final class DisplayController {
         }
 
         let completeErr = CGCompleteDisplayConfiguration(cfg, .forSession)
+        lastConfigurationChange = Date()
         if completeErr != .success {
             log("CGCompleteDisplayConfiguration failed: \(completeErr.rawValue)")
             return false
@@ -357,14 +417,25 @@ final class DisplayController {
         return true
     }
 
-    func reconcileDisplays(reason: String) {
-        guard !isReconciling else { return }
+    /// Applies the current mode. Automatic triggers (wake, reconfiguration) pass
+    /// `userInitiated: false` and are deferred while the display system is
+    /// transitioning or a previous change is still settling.
+    @discardableResult
+    func reconcileDisplays(reason: String, userInitiated: Bool = true) -> ReconcileResult {
+        guard !isReconciling else { return .done }
         isReconciling = true
         defer { isReconciling = false }
 
+        if !userInitiated {
+            if displaySystemIsTransitioning() {
+                log("[\(reason)] Display system is asleep/transitioning; deferring.")
+                return .deferred(Timing.stabilityRecheck)
+            }
+        }
+
         guard findBuiltinDisplayID() != nil else {
             log("[\(reason)] Built-in display ID not found; skipping reconcile.")
-            return
+            return .done
         }
 
         let mode = OperatingMode.load()
@@ -386,10 +457,19 @@ final class DisplayController {
             }
         }
 
-        if desiredEnabled != currentlyOnline {
-            log("[\(reason)] mode=\(mode.rawValue), external=\(externalCount), builtinOnline=\(currentlyOnline) -> setting enabled=\(desiredEnabled)")
-            _ = setBuiltinEnabled(desiredEnabled)
+        guard desiredEnabled != currentlyOnline else { return .done }
+
+        if !userInitiated {
+            let cooldown = remainingCooldown()
+            if cooldown > 0 {
+                log("[\(reason)] Previous change still settling; deferring \(String(format: "%.1f", cooldown))s.")
+                return .deferred(cooldown + 0.5)
+            }
         }
+
+        log("[\(reason)] mode=\(mode.rawValue), external=\(externalCount), builtinOnline=\(currentlyOnline) -> setting enabled=\(desiredEnabled)")
+        _ = setBuiltinEnabled(desiredEnabled)
+        return .done
     }
 
     func printStatus() {
@@ -425,9 +505,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         registerWorkspaceObservers()
         registerDistributedModeObserver()
 
-        DisplayController.shared.log("BuiltinDisplayGuard started (mode=\(OperatingMode.load().rawValue)).")
-        DisplayController.shared.reconcileDisplays(reason: "launch")
+        DisplayController.shared.log("BuiltinDisplayGuard \(appVersion) started (mode=\(OperatingMode.load().rawValue)).")
         rebuildMenu()
+        scheduleReconcile(delay: 1.0, reason: "launch")
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -441,6 +521,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func registerWorkspaceObservers() {
         let nc = NSWorkspace.shared.notificationCenter
+        nc.addObserver(self, selector: #selector(handleSleep(_:)), name: NSWorkspace.willSleepNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleSleep(_:)), name: NSWorkspace.screensDidSleepNotification, object: nil)
         nc.addObserver(self, selector: #selector(handleWake(_:)), name: NSWorkspace.didWakeNotification, object: nil)
         nc.addObserver(self, selector: #selector(handleWake(_:)), name: NSWorkspace.screensDidWakeNotification, object: nil)
     }
@@ -455,25 +537,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func handleExternalModeChange(_ notification: Notification) {
-        scheduleReconcile(delay: 0.1, reason: "cli-mode-change")
+        // The CLI already applied the change itself; only refresh the menu here.
+        rebuildMenu()
+    }
+
+    @objc private func handleSleep(_ notification: Notification) {
+        DisplayController.shared.screensAsleep = true
+        pendingReconcileWorkItem?.cancel()
+        pendingReconcileWorkItem = nil
+        DisplayController.shared.log("[\(notification.name.rawValue)] Screens going to sleep; reconciliation paused.")
     }
 
     @objc private func handleWake(_ notification: Notification) {
-        scheduleReconcile(delay: 1.5, reason: "wake")
+        DisplayController.shared.screensAsleep = false
+        scheduleReconcile(delay: Timing.afterWake, reason: "wake")
     }
 
     fileprivate func handleDisplayReconfiguration(flags: CGDisplayChangeSummaryFlags) {
         if flags.contains(.beginConfigurationFlag) {
             return
         }
-        scheduleReconcile(delay: 0.8, reason: "display-reconfig")
+        // Never react while screens are asleep; the wake handler will reconcile.
+        if DisplayController.shared.screensAsleep {
+            return
+        }
+        scheduleReconcile(delay: Timing.afterReconfig, reason: "display-reconfig")
     }
 
-    private func scheduleReconcile(delay: TimeInterval, reason: String) {
+    /// Debounced, automatic reconciliation. Waits until the display topology is
+    /// unchanged between two checks before touching the configuration.
+    private func scheduleReconcile(delay: TimeInterval, reason: String, attempt: Int = 0, previousSnapshot: String? = nil) {
         pendingReconcileWorkItem?.cancel()
+        let snapshotAtSchedule = previousSnapshot ?? DisplayController.shared.topologySnapshot()
         let item = DispatchWorkItem { [weak self] in
-            DisplayController.shared.reconcileDisplays(reason: reason)
-            self?.rebuildMenu()
+            guard let self = self else { return }
+            let controller = DisplayController.shared
+            let current = controller.topologySnapshot()
+
+            if current != snapshotAtSchedule {
+                if attempt < Timing.maxStabilityAttempts {
+                    self.scheduleReconcile(delay: Timing.stabilityRecheck, reason: reason, attempt: attempt + 1, previousSnapshot: current)
+                } else {
+                    controller.log("[\(reason)] Display topology did not stabilize; skipping this event.")
+                }
+                return
+            }
+
+            switch controller.reconcileDisplays(reason: reason, userInitiated: false) {
+            case .done:
+                self.rebuildMenu()
+            case .deferred(let wait):
+                if attempt < Timing.maxStabilityAttempts {
+                    self.scheduleReconcile(delay: wait, reason: reason, attempt: attempt + 1)
+                } else {
+                    controller.log("[\(reason)] Gave up after \(attempt + 1) attempts.")
+                }
+            }
         }
         pendingReconcileWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
